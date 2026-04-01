@@ -75,17 +75,18 @@ type Options struct {
 // LaunchTemplate holds the dynamically generated launch template parameters
 type LaunchTemplate struct {
 	*Options
-	UserData                bootstrap.Bootstrapper
-	BlockDeviceMappings     []*v1.BlockDeviceMapping
-	MetadataOptions         *v1.MetadataOptions
-	AMIID                   string
-	InstanceTypes           []*cloudprovider.InstanceType `hash:"ignore"`
-	DetailedMonitoring      bool
-	EFACount                int
-	CapacityType            string
-	CapacityReservationID   string
-	CapacityReservationType v1.CapacityReservationType
-	Tenancy                 string
+	UserData                   bootstrap.Bootstrapper
+	BlockDeviceMappings        []*v1.BlockDeviceMapping
+	MetadataOptions            *v1.MetadataOptions
+	AMIID                      string
+	InstanceTypes              []*cloudprovider.InstanceType `hash:"ignore"`
+	DetailedMonitoring         bool
+	EFACount                   int
+	EFAOnlySecondaryInterfaces bool // When true, secondary EFA interfaces use efa-only type (no IP allocation)
+	CapacityType               string
+	CapacityReservationID      string
+	CapacityReservationType    v1.CapacityReservationType
+	Tenancy                    string
 }
 
 // AMIFamily can be implemented to override the default logic for generating dynamic launch template parameters
@@ -174,11 +175,20 @@ func (r DefaultResolver) Resolve(nodeClass *v1.EC2NodeClass, nodeClaim *karpv1.N
 				}
 			}
 			return launchTemplateParams{
-				efaCount: lo.Ternary(
-					lo.Contains(lo.Keys(nodeClaim.Spec.Resources.Requests), v1.ResourceEFA),
-					int(lo.ToPtr(it.Capacity[v1.ResourceEFA]).Value()),
-					0,
-				),
+				efaCount: func() int {
+					if lo.Contains(lo.Keys(nodeClaim.Spec.Resources.Requests), v1.ResourceEFA) {
+						// Pod-driven EFA requests take precedence
+						return int(lo.ToPtr(it.Capacity[v1.ResourceEFA]).Value())
+					} else if nodeClass.Spec.EFA != nil && lo.FromPtr(nodeClass.Spec.EFA.Enabled) {
+						// EC2NodeClass EFA configuration for static allocation
+						if nodeClass.Spec.EFA.Count != nil {
+							return int(*nodeClass.Spec.EFA.Count)
+						}
+						// Use max EFA supported by instance type
+						return int(lo.ToPtr(it.Capacity[v1.ResourceEFA]).Value())
+					}
+					return 0
+				}(),
 				maxPods: int(it.Capacity.Pods().Value()),
 				// If we're dealing with reserved instances, there's only going to be a single instance per group. This invariant
 				// is due to reservation IDs not being shared across instance types. Because of this, we don't need to worry about
@@ -302,12 +312,18 @@ func (r DefaultResolver) resolveLaunchTemplates(
 				nodeClass.Spec.UserData,
 				options.InstanceStorePolicy,
 			),
-			BlockDeviceMappings:     nodeClass.Spec.BlockDeviceMappings,
-			MetadataOptions:         nodeClass.Spec.MetadataOptions,
-			DetailedMonitoring:      aws.ToBool(nodeClass.Spec.DetailedMonitoring),
-			AMIID:                   amiID,
-			InstanceTypes:           instanceTypes,
-			EFACount:                efaCount,
+			BlockDeviceMappings: nodeClass.Spec.BlockDeviceMappings,
+			MetadataOptions:     nodeClass.Spec.MetadataOptions,
+			DetailedMonitoring:  aws.ToBool(nodeClass.Spec.DetailedMonitoring),
+			AMIID:               amiID,
+			InstanceTypes:       instanceTypes,
+			EFACount:            efaCount,
+			EFAOnlySecondaryInterfaces: func() bool {
+				if nodeClass.Spec.EFA != nil {
+					return lo.FromPtr(nodeClass.Spec.EFA.EFAOnlySecondaryInterfaces)
+				}
+				return false
+			}(),
 			CapacityType:            capacityType,
 			CapacityReservationID:   id,
 			CapacityReservationType: capacityReservationType,
